@@ -1,0 +1,603 @@
+// Supply Chain Operations ERP - data model
+// Covers: RBAC, Ordering/Planning, Customs, WH Inbound & Inventory Mgmt,
+// Last-mile Distribution, Local 3PP, and an immutable audit trail.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ---------------------------------------------------------------------------
+// RBAC
+// ---------------------------------------------------------------------------
+
+enum Role {
+  ADMIN
+  MATERIAL_PLANNER // MP / Planning / Sales
+  PFA_PP // PFA / PP
+  SOLUTION_ENGINEER // Solution & Engineering
+  EPC
+  SUPPLY_LDM // Supply Logistics Delivery Manager
+  WAREHOUSE_LSP // Warehouse Provider (LSP)
+  CUSTOMS_BROKER // Customs Broker / SAN Build
+  DSP_ASP // Distributor / Site Installer
+}
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  name         String
+  passwordHash String
+  role         Role
+  createdAt    DateTime @default(now())
+
+  ordersCreated      Order[]            @relation("OrderCreatedBy")
+  auditLogs          AuditLog[]
+  scrapApprovals     ScrapApproval[]
+  lastMileDeliveries LastMileDelivery[] @relation("DeliveryDriver")
+}
+
+// ---------------------------------------------------------------------------
+// Master data
+// ---------------------------------------------------------------------------
+
+model Material {
+  id          String  @id @default(cuid())
+  sku         String  @unique
+  description String
+  uom         String  @default("PCS")
+
+  stock          StockItem[]
+  boqItems       BoqItem[]
+  reconItems     ReconItem[]
+  countItems     CountSheetItem[]
+}
+
+enum WarehouseType {
+  PROJECT
+  SITE
+  CUSTOMER
+}
+
+model Warehouse {
+  id   String        @id @default(cuid())
+  code String        @unique
+  name String
+  type WarehouseType @default(PROJECT)
+
+  stock          StockItem[]
+  tallySheets    TallySheet[]
+  reconciliations WeeklyReconciliation[]
+  cycleCounts    CycleCount[]
+  obds           OutboundDelivery[]
+}
+
+model StockItem {
+  id          String    @id @default(cuid())
+  material    Material  @relation(fields: [materialId], references: [id])
+  materialId  String
+  warehouse   Warehouse @relation(fields: [warehouseId], references: [id])
+  warehouseId String
+  qtyOnHand   Int       @default(0)
+  qtyReserved Int       @default(0) // unreserved = qtyOnHand - qtyReserved
+
+  @@unique([materialId, warehouseId])
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1: Ordering Preparation & Planning
+// ---------------------------------------------------------------------------
+
+enum ContractStatus {
+  ACTIVE
+  EXPIRED
+}
+
+model ValueContract {
+  id        String         @id @default(cuid())
+  code      String         @unique // VC number
+  customer  String
+  startDate DateTime
+  endDate   DateTime
+  status    ContractStatus @default(ACTIVE)
+
+  wbsList Wbs[]
+  orders  Order[]
+}
+
+model Wbs {
+  id         String        @id @default(cuid())
+  code       String        @unique // WBS element
+  network    String // NW
+  active     Boolean       @default(true)
+  contract   ValueContract @relation(fields: [contractId], references: [id])
+  contractId String
+
+  orders          Order[]
+  materialRequests MaterialRequest[]
+}
+
+enum OrderStatus {
+  DRAFT
+  CONTRACT_VALIDATED
+  STOCK_CHECKED
+  BOQ_CREATED
+  PROPOSAL_CREATED
+  INQUIRY_RELEASED
+  PO_CREATED
+  CLOSED
+}
+
+model Order {
+  id                  String      @id @default(cuid())
+  cpoEstaNumber       String      @unique
+  customer            String
+  status              OrderStatus @default(DRAFT)
+  requiredDeliveryDate DateTime?
+  contract            ValueContract? @relation(fields: [contractId], references: [id])
+  contractId          String?
+  wbs                 Wbs?        @relation(fields: [wbsId], references: [id])
+  wbsId               String?
+  createdBy           User        @relation("OrderCreatedBy", fields: [createdById], references: [id])
+  createdById         String
+  createdAt           DateTime    @default(now())
+
+  boqItems        BoqItem[]
+  premiumProposal PremiumProposal?
+  purchaseOrders  PurchaseOrder[]
+  shipments       Shipment[]
+}
+
+model BoqItem {
+  id         String   @id @default(cuid())
+  order      Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  orderId    String
+  material   Material @relation(fields: [materialId], references: [id])
+  materialId String
+  qty        Int
+  site       String
+}
+
+enum ProposalStatus {
+  DRAFT
+  CLARIFIED
+}
+
+model PremiumProposal {
+  id            String         @id @default(cuid())
+  order         Order          @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  orderId       String         @unique
+  status        ProposalStatus @default(DRAFT)
+  importQty     Int            @default(0)
+  localStockQty Int            @default(0)
+  notes         String?
+  createdAt     DateTime       @default(now())
+}
+
+enum PoStatus {
+  PENDING
+  CREATED
+  FAILED
+  ESCALATED
+}
+
+model PurchaseOrder {
+  id           String    @id @default(cuid())
+  poNumber     String    @unique
+  order        Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  orderId      String
+  status       PoStatus  @default(PENDING)
+  sapDocNumber String?
+  rdd          DateTime? // required delivery date
+  escalationNote String?
+  createdAt    DateTime  @default(now())
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2: Customs & Material Delivery
+// ---------------------------------------------------------------------------
+
+enum ShipmentMode {
+  AIR
+  SEA
+}
+
+enum ShipmentStatus {
+  PRE_ALERT
+  IN_TRANSIT
+  ARRIVED
+  CLEARED
+  DELIVERED
+}
+
+model Shipment {
+  id          String         @id @default(cuid())
+  reference   String         @unique
+  order       Order?         @relation(fields: [orderId], references: [id])
+  orderId     String?
+  awbBl       String?
+  forwarder   String?
+  mode        ShipmentMode   @default(AIR)
+  status      ShipmentStatus @default(PRE_ALERT)
+  eta         DateTime?
+  invoiceRef  String?
+  packingList String?
+  createdAt   DateTime       @default(now())
+
+  declaration CustomsDeclaration?
+  tallySheets TallySheet[]
+}
+
+enum DeclarationType {
+  IMPORT
+  EXPORT
+}
+
+enum CustomsLane {
+  GREEN
+  YELLOW
+  RED
+}
+
+enum DeclarationStatus {
+  DRAFT
+  SUBMITTED
+  INSPECTION
+  RELEASED
+}
+
+enum TaxPaymentStatus {
+  PENDING
+  REQUESTED
+  APPROVED
+  PAID
+}
+
+model CustomsDeclaration {
+  id               String            @id @default(cuid())
+  shipment         Shipment          @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
+  shipmentId       String            @unique
+  type             DeclarationType   @default(IMPORT)
+  hsCode           String?
+  lane             CustomsLane?
+  status           DeclarationStatus @default(DRAFT)
+  dutyAmount       Float             @default(0)
+  taxPaymentStatus TaxPaymentStatus  @default(PENDING)
+  approvedById     String?
+  createdAt        DateTime          @default(now())
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3: WH Inbound & Inventory Management
+// ---------------------------------------------------------------------------
+
+enum TallyStatus {
+  OPEN
+  COMPLETED
+  GR_POSTED
+}
+
+model TallySheet {
+  id          String      @id @default(cuid())
+  reference   String      @unique
+  shipment    Shipment?   @relation(fields: [shipmentId], references: [id])
+  shipmentId  String?
+  warehouse   Warehouse   @relation(fields: [warehouseId], references: [id])
+  warehouseId String
+  status      TallyStatus @default(OPEN)
+  createdAt   DateTime    @default(now())
+
+  items        TallyItem[]
+  gidr         Gidr?
+  goodsReceipt GoodsReceipt?
+}
+
+model TallyItem {
+  id              String     @id @default(cuid())
+  tallySheet      TallySheet @relation(fields: [tallySheetId], references: [id], onDelete: Cascade)
+  tallySheetId    String
+  sku             String
+  description     String
+  expectedQty     Int
+  receivedQty     Int
+  serialNumber    String?
+  cabinetCondition String?    @default("OK")
+}
+
+enum GidrStatus {
+  OPEN
+  UNDER_REVIEW
+  RESOLVED
+}
+
+model Gidr {
+  id           String     @id @default(cuid())
+  reference    String     @unique
+  tallySheet   TallySheet @relation(fields: [tallySheetId], references: [id], onDelete: Cascade)
+  tallySheetId String     @unique
+  description  String
+  status       GidrStatus @default(OPEN)
+  reviewedById String?
+  resolution   String?
+  createdAt    DateTime   @default(now())
+}
+
+enum SyncStatus {
+  PENDING
+  SYNCED
+  FAILED
+}
+
+model GoodsReceipt {
+  id           String     @id @default(cuid())
+  reference    String     @unique
+  tallySheet   TallySheet @relation(fields: [tallySheetId], references: [id], onDelete: Cascade)
+  tallySheetId String     @unique
+  sapDocNumber String?
+  wmsDocNumber String?
+  sapSync      SyncStatus @default(PENDING)
+  wmsSync      SyncStatus @default(PENDING)
+  postedById   String?
+  createdAt    DateTime   @default(now())
+}
+
+enum ReconStatus {
+  OPEN
+  RESOLVED
+}
+
+model WeeklyReconciliation {
+  id          String      @id @default(cuid())
+  reference   String      @unique
+  warehouse   Warehouse   @relation(fields: [warehouseId], references: [id])
+  warehouseId String
+  weekOf      DateTime
+  status      ReconStatus @default(OPEN)
+  createdAt   DateTime    @default(now())
+
+  items ReconItem[]
+}
+
+model ReconItem {
+  id        String               @id @default(cuid())
+  recon     WeeklyReconciliation @relation(fields: [reconId], references: [id], onDelete: Cascade)
+  reconId   String
+  material  Material             @relation(fields: [materialId], references: [id])
+  materialId String
+  sapQty    Int // MB52
+  wmsQty    Int
+  variance  Int // sapQty - wmsQty
+  note      String?
+}
+
+enum CountType {
+  CYCLE_COUNT
+  STOCK_TAKE
+}
+
+enum CountStatus {
+  PLANNED
+  FROZEN
+  FIRST_COUNT
+  RECOUNT
+  FINAL_COUNT
+  CLOSED
+}
+
+model CycleCount {
+  id          String      @id @default(cuid())
+  reference   String      @unique
+  warehouse   Warehouse   @relation(fields: [warehouseId], references: [id])
+  warehouseId String
+  type        CountType   @default(CYCLE_COUNT)
+  period      String // e.g. 2026-06 or 2026
+  status      CountStatus @default(PLANNED)
+  frozen      Boolean     @default(false)
+  adjustmentDoc String? // claim letter / credit note ref
+  createdAt   DateTime    @default(now())
+
+  items CountSheetItem[]
+}
+
+model CountSheetItem {
+  id          String     @id @default(cuid())
+  count       CycleCount @relation(fields: [countId], references: [id], onDelete: Cascade)
+  countId     String
+  material    Material   @relation(fields: [materialId], references: [id])
+  materialId  String
+  systemQty   Int
+  firstCount  Int?
+  recount     Int?
+  finalCount  Int?
+}
+
+enum ScrapStatus {
+  DRAFT
+  PENDING_PM
+  PENDING_HEAD_OPS
+  PENDING_BUSINESS_CONTROLLER
+  APPROVED
+  REJECTED
+  EXECUTED
+}
+
+enum ApprovalLevel {
+  PM
+  HEAD_OF_OPS
+  BUSINESS_CONTROLLER
+}
+
+enum ApprovalDecision {
+  APPROVED
+  REJECTED
+}
+
+model ScrapRequest {
+  id          String      @id @default(cuid())
+  reference   String      @unique // MMR number
+  description String
+  reason      String?
+  status      ScrapStatus @default(DRAFT)
+  createdById String
+  createdAt   DateTime    @default(now())
+
+  items     ScrapItem[]
+  approvals ScrapApproval[]
+}
+
+model ScrapItem {
+  id        String       @id @default(cuid())
+  request   ScrapRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  requestId String
+  sku       String
+  description String
+  qty       Int
+}
+
+model ScrapApproval {
+  id         String           @id @default(cuid())
+  request    ScrapRequest     @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  requestId  String
+  level      ApprovalLevel
+  approver   User             @relation(fields: [approverId], references: [id])
+  approverId String
+  decision   ApprovalDecision
+  comment    String?
+  createdAt  DateTime         @default(now())
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4: Last-mile Distribution
+// ---------------------------------------------------------------------------
+
+enum MrStatus {
+  DRAFT
+  APPROVED
+  OBD_CREATED
+  COMPLETED
+}
+
+model MaterialRequest {
+  id          String   @id @default(cuid())
+  reference   String   @unique // MR number
+  site        String
+  wbs         Wbs?     @relation(fields: [wbsId], references: [id])
+  wbsId       String?
+  status      MrStatus @default(DRAFT)
+  requestedById String
+  createdAt   DateTime @default(now())
+
+  items MaterialRequestItem[]
+  obd   OutboundDelivery?
+}
+
+model MaterialRequestItem {
+  id         String          @id @default(cuid())
+  request    MaterialRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  requestId  String
+  sku        String
+  description String
+  qty        Int
+}
+
+enum ObdStatus {
+  CREATED
+  PICKED
+  PGI_DONE
+  IN_TRANSIT
+  DELIVERED
+}
+
+model OutboundDelivery {
+  id          String          @id @default(cuid())
+  reference   String          @unique // OBD number
+  request     MaterialRequest @relation(fields: [requestId], references: [id])
+  requestId   String          @unique
+  warehouse   Warehouse       @relation(fields: [warehouseId], references: [id])
+  warehouseId String
+  status      ObdStatus       @default(CREATED)
+  sapDocNumber String?
+  createdAt   DateTime        @default(now())
+
+  delivery LastMileDelivery?
+}
+
+enum DeliveryStatus {
+  ASSIGNED
+  IN_TRANSIT
+  DELIVERED
+  PROCESS_END
+}
+
+model LastMileDelivery {
+  id                 String         @id @default(cuid())
+  reference          String         @unique
+  obd                OutboundDelivery @relation(fields: [obdId], references: [id], onDelete: Cascade)
+  obdId              String         @unique
+  driver             User?          @relation("DeliveryDriver", fields: [driverId], references: [id])
+  driverId           String?
+  siteLocation       String
+  deliveryNoteNumber String?
+  status             DeliveryStatus @default(ASSIGNED)
+  createdAt          DateTime       @default(now())
+
+  pod Pod?
+}
+
+model Pod {
+  id         String           @id @default(cuid())
+  delivery   LastMileDelivery @relation(fields: [deliveryId], references: [id], onDelete: Cascade)
+  deliveryId String           @unique
+  photoUrl   String?
+  signature  String?
+  receivedBy String
+  createdAt  DateTime         @default(now())
+}
+
+// ---------------------------------------------------------------------------
+// Local 3PP (P2P)
+// ---------------------------------------------------------------------------
+
+enum LocalPoStatus {
+  RECEIVED
+  CREATED
+  DELIVERED
+  GR_POSTED
+  BALANCED
+  CLOSED
+}
+
+model LocalPo {
+  id        String        @id @default(cuid())
+  poNumber  String        @unique
+  vendor    String
+  status    LocalPoStatus @default(RECEIVED)
+  grPosted  Boolean       @default(false)
+  irPosted  Boolean       @default(false)
+  balanced  Boolean       @default(false)
+  amount    Float         @default(0)
+  createdAt DateTime      @default(now())
+}
+
+// ---------------------------------------------------------------------------
+// Audit trail (immutable, 7-year retention)
+// ---------------------------------------------------------------------------
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  user       User?    @relation(fields: [userId], references: [id])
+  userId     String?
+  actorEmail String
+  action     String
+  entityType String
+  entityId   String?
+  details    Json?
+  createdAt  DateTime @default(now())
+
+  @@index([entityType, entityId])
+  @@index([createdAt])
+}
